@@ -1429,9 +1429,278 @@ async def delete_planned_activity(window_id: str):
 # HTML page
 # ---------------------------------------------------------------------------
 
+@router.get("/api/memory/graph")
+async def memory_graph():
+    """Node-link view of the Security Context Graph: the entities RAPTOR knows
+    (devices / users), the alerts that touched them, and the memories it learned —
+    composed read-only from the live collections for the console's graph view.
+
+    Node kinds: device, user, alert. Alert nodes carry the AI verdict, whether it
+    matched the human outcome, and any memory tier learned from the ticket. Edges:
+    device<->user (logged_on), alert->device (on), alert->user (by)."""
+    from app.database import get_collection
+    ents = await get_collection("eg_entities").find({}).to_list(500)
+    rels = await get_collection("eg_relationships").find({}).to_list(1000)
+    shadows = await get_collection("eg_shadow_results").find({}).to_list(500)
+    mems = await get_collection("eg_memories").find({}).to_list(500)
+
+    mem_by_key: dict[str, dict] = {}
+    for m in mems:
+        k = m.get("jira_key") or ""
+        if k:
+            mem_by_key[k] = {"tier": m.get("tier", ""), "reason": m.get("quarantine_reason", "")}
+
+    nodes: list[dict] = []
+    seen: set[str] = set()
+
+    def add(nid: str, kind: str, label: str, **extra) -> None:
+        if nid in seen:
+            return
+        seen.add(nid)
+        nodes.append({"id": nid, "kind": kind, "label": label, **extra})
+
+    id2node: dict[str, str] = {}
+    for e in ents:
+        et = e.get("entity_type")
+        val = e.get("value", "")
+        if et == "device":
+            nid = "device:" + val
+            add(nid, "device", val, risk=round(float(e.get("risk_score", 0) or 0), 2),
+                alerts=int(e.get("alert_count", 0) or 0))
+        elif et == "user":
+            nid = "user:" + val
+            add(nid, "user", val.split("@")[0], risk=round(float(e.get("risk_score", 0) or 0), 2),
+                alerts=int(e.get("alert_count", 0) or 0))
+        else:
+            continue
+        id2node[str(e.get("_id"))] = nid
+
+    edges: list[dict] = []
+    for r in rels:
+        s = id2node.get(str(r.get("from_id")))
+        t = id2node.get(str(r.get("to_id")))
+        if s and t:
+            edges.append({"s": s, "t": t, "kind": r.get("rel_type", "rel")})
+
+    for sh in shadows:
+        key = sh.get("jira_key", "")
+        if not key:
+            continue
+        aid = "alert:" + key
+        mem = mem_by_key.get(key, {})
+        add(aid, "alert", (sh.get("alert_name", key) or key)[:36], jira=key,
+            verdict=sh.get("ai_triage_class", ""), match=sh.get("verdict_match"),
+            tier=mem.get("tier", ""), conflict=mem.get("reason", ""))
+        dev = sh.get("device_name", "")
+        usr = sh.get("user_name", "")
+        if dev and ("device:" + dev) in seen:
+            edges.append({"s": aid, "t": "device:" + dev, "kind": "on"})
+        if usr and ("user:" + usr) in seen:
+            edges.append({"s": aid, "t": "user:" + usr, "kind": "by"})
+
+    return {"nodes": nodes, "edges": edges,
+            "counts": {"device": sum(1 for n in nodes if n["kind"] == "device"),
+                       "user": sum(1 for n in nodes if n["kind"] == "user"),
+                       "alert": sum(1 for n in nodes if n["kind"] == "alert")}}
+
+
+
 @router.get("/memory/quarantine", response_class=HTMLResponse, include_in_schema=False)
 async def quarantine_page():
     return HTMLResponse(_render_page())
+
+
+@router.get("/memory/graph", response_class=HTMLResponse, include_in_schema=False)
+async def graph_page():
+    """Standalone full-screen Security Context Graph — same data + rendering as the
+    AI-Memory tab, on its own page (opens in a new tab; nice for a clean recording)."""
+    return HTMLResponse(_render_graph_page())
+
+
+def _render_graph_page() -> str:
+    return (r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Security Context Graph — RAPTOR</title>
+<style>
+  :root{--ink:#080A0E;--ink-2:#0C1116;--panel:#12151B;--panel-3:#1E2430;--line:#252B36;--line-2:#2E3644;
+    --text:#DDE1E8;--text-bright:#F3F6FB;--muted:#8E96A4;--faint:#59616E;--ghost:#3C4757;--accent:#9E86F0;
+    --accent-soft:rgba(158,134,240,.10);--good:#46B87A;--med:#E6C34C;--pend:#6C93C0;
+    --mono:"SF Mono",ui-monospace,Menlo,Consolas,monospace;--sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,system-ui,sans-serif;}
+  *{box-sizing:border-box;}
+  html,body{height:100%;margin:0;}
+  body{background:var(--ink);color:var(--text);font-family:var(--sans);font-size:13px;display:flex;flex-direction:column;overflow:hidden;-webkit-font-smoothing:antialiased;}
+  header{flex:0 0 auto;display:flex;align-items:center;gap:14px;padding:12px 20px;border-bottom:1px solid var(--line);background:linear-gradient(180deg,var(--ink-2),var(--ink));}
+  header .wm{font-family:var(--mono);letter-spacing:.16em;font-size:14px;font-weight:650;color:var(--accent);}
+  header h1{margin:0;font-size:14px;font-weight:600;letter-spacing:.02em;color:var(--text-bright);}
+  header .sub{color:var(--faint);font-size:11px;font-family:var(--mono);}
+  header .sp{flex:1;}
+  header a{color:var(--muted);font-size:12.5px;font-weight:600;border:1px solid var(--line-2);padding:7px 12px;border-radius:9px;transition:.15s;text-decoration:none;}
+  header a:hover{color:var(--text);background:var(--panel);}
+  main{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:1fr 320px;gap:14px;padding:14px 18px 18px;}
+  @media (max-width:900px){main{grid-template-columns:1fr;}}
+  .gcanvas-wrap{position:relative;background:radial-gradient(ellipse 80% 80% at 50% 40%,#0e131b,var(--ink-2));border:1px solid var(--line);border-radius:12px;overflow:hidden;height:100%;}
+  #gcanvas{display:block;width:100%;height:100%;cursor:grab;}
+  #gcanvas:active{cursor:grabbing;}
+  .glegend{position:absolute;top:12px;left:12px;background:rgba(8,10,14,.72);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:11px;color:var(--muted);backdrop-filter:blur(4px);pointer-events:none;}
+  .gl-row{display:flex;align-items:center;gap:8px;line-height:1.7;}
+  .gl-dot{width:9px;height:9px;border-radius:50%;flex:none;}
+  .gl-ring{width:10px;height:10px;border-radius:50%;flex:none;border:1.5px dashed var(--med);}
+  .ghint{position:absolute;bottom:11px;left:0;right:0;text-align:center;font-family:var(--mono);font-size:10px;color:var(--faint);pointer-events:none;}
+  .ginfo{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;overflow-y:auto;height:100%;}
+  .gi-empty{color:var(--faint);font-size:12px;line-height:1.6;}
+  .gi-empty span{color:var(--ghost);font-size:11.5px;}
+  .gi-kind{font-family:var(--mono);font-size:9.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--faint);}
+  .gi-title{font-size:15px;font-weight:700;letter-spacing:-.02em;margin:6px 0 12px;word-break:break-word;color:var(--text-bright);}
+  .gi-kv{display:flex;justify-content:space-between;gap:10px;padding:7px 0;border-bottom:1px solid var(--line);font-size:12px;}
+  .gi-kv .k{color:var(--faint);}
+  .gi-kv .v{color:var(--text);font-family:var(--mono);text-align:right;}
+  .gi-bar{height:6px;border-radius:4px;background:var(--panel-3);overflow:hidden;margin-top:6px;}
+  .gi-bar i{display:block;height:100%;border-radius:4px;}
+  .gi-links{margin-top:14px;}
+  .gi-link{display:flex;align-items:center;gap:8px;font-size:12px;padding:6px 0;color:var(--muted);border-bottom:1px solid rgba(37,43,54,.5);cursor:pointer;}
+  .gi-link:hover{color:var(--text);}
+  .gi-link .gl-dot{width:8px;height:8px;}
+</style></head>
+<body>
+  <header>
+    <span class="wm">R<b style="color:var(--text-bright)">A</b>PTOR</span>
+    <h1>Security Context Graph</h1>
+    <span class="sub" id="gcount"></span>
+    <span class="sp"></span>
+    <a href="/edr-triage">Triage Console</a>
+    <a href="/memory/quarantine">AI Memory</a>
+  </header>
+  <main>
+    <div class="gcanvas-wrap">
+      <canvas id="gcanvas"></canvas>
+      <div class="glegend">
+        <div class="gl-row"><span class="gl-dot" style="background:#6C93C0"></span>Device</div>
+        <div class="gl-row"><span class="gl-dot" style="background:#9E86F0"></span>User</div>
+        <div class="gl-row" style="margin-top:6px;color:var(--faint);font-size:9.5px;letter-spacing:.08em">ALERT VERDICT</div>
+        <div class="gl-row"><span class="gl-dot" style="background:#46B87A"></span>Auto-closed FP</div>
+        <div class="gl-row"><span class="gl-dot" style="background:#E8913A"></span>Auto-closed TP</div>
+        <div class="gl-row"><span class="gl-dot" style="background:#6C93C0"></span>Needs L2</div>
+        <div class="gl-row"><span class="gl-dot" style="background:#F05552"></span>Urgent</div>
+        <div class="gl-row" style="margin-top:6px"><span class="gl-ring"></span>AI&#8596;human disagreement</div>
+      </div>
+      <div class="ghint">drag to reposition &#183; hover a node to trace its links &#183; click for details</div>
+    </div>
+    <div class="ginfo" id="ginfo">
+      <div class="gi-empty">Hover or click a node.<br/><span>Devices and users are the entities RAPTOR tracks; alerts link them, colored by verdict. A dashed ring marks where the AI and the analyst disagreed — the memory it learned from.</span></div>
+    </div>
+  </main>
+<script>
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+//%%GRAPH_JS%%
+document.addEventListener('DOMContentLoaded',function(){gInit();loadGraph();
+  var c=document.getElementById('gcount');
+  fetch('/api/memory/graph').then(function(r){return r.json();}).then(function(d){var k=d.counts||{};if(c)c.textContent=(k.device||0)+' devices · '+(k.user||0)+' users · '+(k.alert||0)+' alerts';}).catch(function(){});
+});
+</script>
+</body></html>""".replace("//%%GRAPH_JS%%", _GRAPH_JS))
+
+
+_GRAPH_JS = r'''
+/* ── Context Graph — self-contained canvas force-graph (no libraries) ───────── */
+var GRAPH={nodes:[],edges:[],idx:{},data:null,built:false,started:false,raf:null,hover:null,sel:null,drag:null};
+function gVcol(v){return {AUTO_CLOSED_FP:'#46B87A',AUTO_CLOSED_TP:'#E8913A',NEEDS_L2:'#6C93C0',URGENT:'#F05552',PENDING:'#8E96A4'}[v]||'#8E96A4';}
+function gColor(n){return n.kind==='device'?'#6C93C0':(n.kind==='user'?'#9E86F0':gVcol(n.verdict));}
+function gR(n){return n.kind==='alert'?6:Math.min(8+(n.alerts||0)*1.6+(n.risk||0)*10,20);}
+function loadGraph(){
+  fetch('/api/memory/graph').then(function(r){return r.json();}).then(function(d){
+    GRAPH.data=d;GRAPH.built=false;
+    var tc=document.getElementById('cnt-graph-tab');if(tc)tc.textContent=(d.nodes||[]).length;
+    var pane=document.getElementById('pane-graph');
+    var show=pane?pane.classList.contains('on'):!!document.getElementById('gcanvas');
+    if(show){gInit();ensureGraph();startGraph();}
+  }).catch(function(){});
+}
+function ensureGraph(){
+  if(GRAPH.built||!GRAPH.data)return;
+  var cv=document.getElementById('gcanvas');if(!cv)return;
+  var W=cv.clientWidth||900,H=cv.clientHeight||560,d=GRAPH.data,idx={};
+  GRAPH.nodes=d.nodes.map(function(n,i){
+    var a=(i/Math.max(d.nodes.length,1))*Math.PI*2,rad=Math.min(W,H)*0.34;
+    var nn={};for(var k in n)nn[k]=n[k];
+    nn.x=W/2+Math.cos(a)*rad+(i%7-3)*6;nn.y=H/2+Math.sin(a)*rad+(i%5-2)*6;nn.vx=0;nn.vy=0;
+    idx[n.id]=nn;return nn;
+  });
+  GRAPH.edges=d.edges.map(function(e){return {s:idx[e.s],t:idx[e.t],kind:e.kind};}).filter(function(e){return e.s&&e.t;});
+  GRAPH.idx=idx;GRAPH.built=true;
+}
+function gTick(){
+  var N=GRAPH.nodes,E=GRAPH.edges,cv=document.getElementById('gcanvas');if(!cv)return;
+  var W=cv.clientWidth,H=cv.clientHeight,i,j;
+  for(i=0;i<N.length;i++){var a=N[i];for(j=i+1;j<N.length;j++){var b=N[j];
+    var dx=a.x-b.x,dy=a.y-b.y,d2=dx*dx+dy*dy+0.01,dist=Math.sqrt(d2),f=3000/d2,fx=dx/dist*f,fy=dy/dist*f;
+    a.vx+=fx;a.vy+=fy;b.vx-=fx;b.vy-=fy;}}
+  E.forEach(function(e){var dx=e.t.x-e.s.x,dy=e.t.y-e.s.y,dist=Math.sqrt(dx*dx+dy*dy)+0.01;
+    var tgt=e.kind==='logged_on'?95:78,f=(dist-tgt)*0.02,fx=dx/dist*f,fy=dy/dist*f;
+    e.s.vx+=fx;e.s.vy+=fy;e.t.vx-=fx;e.t.vy-=fy;});
+  N.forEach(function(n){n.vx+=(W/2-n.x)*0.0022;n.vy+=(H/2-n.y)*0.0022;n.vx*=0.85;n.vy*=0.85;
+    if(n!==GRAPH.drag){n.x+=n.vx;n.y+=n.vy;}
+    n.x=Math.max(22,Math.min(W-22,n.x));n.y=Math.max(22,Math.min(H-22,n.y));});
+}
+function gDraw(){
+  var cv=document.getElementById('gcanvas');if(!cv)return;var ctx=cv.getContext('2d');
+  var dpr=window.devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;
+  if(cv.width!==Math.round(W*dpr)||cv.height!==Math.round(H*dpr)){cv.width=Math.round(W*dpr);cv.height=Math.round(H*dpr);}
+  ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,W,H);
+  var hl=GRAPH.hover||GRAPH.sel,near={};
+  if(hl){near[hl.id]=1;GRAPH.edges.forEach(function(e){if(e.s===hl)near[e.t.id]=1;if(e.t===hl)near[e.s.id]=1;});}
+  GRAPH.edges.forEach(function(e){var on=hl&&(e.s===hl||e.t===hl);
+    ctx.strokeStyle=on?'rgba(158,134,240,.6)':(hl?'rgba(80,90,105,.09)':'rgba(96,106,122,.22)');
+    ctx.lineWidth=on?1.7:1;ctx.beginPath();ctx.moveTo(e.s.x,e.s.y);ctx.lineTo(e.t.x,e.t.y);ctx.stroke();});
+  GRAPH.nodes.forEach(function(n){
+    var dim=hl&&!near[n.id],r=gR(n),col=gColor(n);ctx.globalAlpha=dim?0.22:1;
+    if(n.kind==='alert'&&n.match===false){ctx.beginPath();ctx.arc(n.x,n.y,r+4,0,6.2832);ctx.setLineDash([3,3]);ctx.strokeStyle='#E6C34C';ctx.lineWidth=1.5;ctx.stroke();ctx.setLineDash([]);}
+    else if(n.tier==='golden'){ctx.beginPath();ctx.arc(n.x,n.y,r+4,0,6.2832);ctx.strokeStyle='#E6C34C';ctx.lineWidth=1.5;ctx.stroke();}
+    ctx.beginPath();ctx.arc(n.x,n.y,r,0,6.2832);ctx.fillStyle=col;ctx.fill();
+    if(n===hl){ctx.lineWidth=2;ctx.strokeStyle='#F3F6FB';ctx.stroke();}
+    var lab=n.kind!=='alert'||n===hl||(near[n.id]&&hl);
+    if(lab&&!dim){ctx.globalAlpha=0.92;ctx.fillStyle=n.kind==='alert'?'#AEB6C2':'#DDE1E8';
+      ctx.font=(n.kind==='alert'?'10px ':'11px ')+'ui-monospace,Menlo,monospace';ctx.textAlign='center';
+      ctx.fillText(n.label,n.x,n.y-r-5);}
+    ctx.globalAlpha=1;});
+}
+function gLoop(){if(!GRAPH.started)return;var s;for(s=0;s<2;s++)gTick();gDraw();GRAPH.raf=requestAnimationFrame(gLoop);}
+function startGraph(){if(GRAPH.started||!GRAPH.built)return;GRAPH.started=true;gLoop();}
+function stopGraph(){GRAPH.started=false;if(GRAPH.raf)cancelAnimationFrame(GRAPH.raf);}
+function gNodeAt(mx,my){var best=null,bd=1e9;GRAPH.nodes.forEach(function(n){var r=gR(n)+5,dx=mx-n.x,dy=my-n.y,d=dx*dx+dy*dy;if(d<r*r&&d<bd){bd=d;best=n;}});return best;}
+function gInit(){
+  var cv=document.getElementById('gcanvas');if(!cv||cv._wired)return;cv._wired=true;
+  function P(ev){var r=cv.getBoundingClientRect();return {x:ev.clientX-r.left,y:ev.clientY-r.top};}
+  cv.addEventListener('mousemove',function(ev){var p=P(ev);if(GRAPH.drag){GRAPH.drag.x=p.x;GRAPH.drag.y=p.y;GRAPH.drag.vx=0;GRAPH.drag.vy=0;}else{GRAPH.hover=gNodeAt(p.x,p.y);}});
+  cv.addEventListener('mousedown',function(ev){var p=P(ev),n=gNodeAt(p.x,p.y);if(n){GRAPH.drag=n;GRAPH.sel=n;showGraphInfo(n);}});
+  window.addEventListener('mouseup',function(){GRAPH.drag=null;});
+  cv.addEventListener('mouseleave',function(){GRAPH.hover=null;});
+}
+function showGraphInfo(n){
+  var el=document.getElementById('ginfo');if(!el)return;var col=gColor(n);
+  var h='<div class="gi-kind">'+esc(n.kind)+'</div><div class="gi-title" style="color:'+col+'">'+esc(n.label)+'</div>';
+  if(n.kind==='alert'){
+    h+='<div class="gi-kv"><span class="k">AI verdict</span><span class="v" style="color:'+col+'">'+esc(n.verdict||'—')+'</span></div>';
+    var mc=n.match===false?'#F05552':(n.match===true?'#46B87A':'#8E96A4'),mt=n.match===false?'no — disagreement':(n.match===true?'agreed':'—');
+    h+='<div class="gi-kv"><span class="k">Matched human</span><span class="v" style="color:'+mc+'">'+mt+'</span></div>';
+    if(n.tier)h+='<div class="gi-kv"><span class="k">Memory learned</span><span class="v">'+esc(n.tier)+'</span></div>';
+    if(n.jira)h+='<div class="gi-kv"><span class="k">Ticket</span><span class="v">'+esc(n.jira)+'</span></div>';
+    if(n.conflict)h+='<div style="margin-top:12px;font-size:11.5px;color:var(--muted);line-height:1.55">'+esc(n.conflict)+'</div>';
+  }else{
+    var pct=Math.round((n.risk||0)*100),rc=pct>=66?'#F05552':(pct>=33?'#E8913A':'#46B87A');
+    h+='<div class="gi-kv"><span class="k">Risk score</span><span class="v" style="color:'+rc+'">'+pct+'%</span></div>';
+    h+='<div class="gi-bar"><i style="width:'+pct+'%;background:'+rc+'"></i></div>';
+    h+='<div class="gi-kv" style="margin-top:8px"><span class="k">Alerts touched</span><span class="v">'+(n.alerts||0)+'</span></div>';
+  }
+  var nb=[];GRAPH.edges.forEach(function(e){if(e.s===n)nb.push(e.t);else if(e.t===n)nb.push(e.s);});
+  if(nb.length){h+='<div class="gi-links"><div class="gi-kind">Linked · '+nb.length+'</div>';
+    nb.slice(0,14).forEach(function(m){h+='<div class="gi-link" onclick="gSelect(\''+esc(m.id)+'\')"><span class="gl-dot" style="background:'+gColor(m)+'"></span>'+esc(m.label)+'</div>';});
+    h+='</div>';}
+  el.innerHTML=h;
+}
+function gSelect(id){var n=GRAPH.idx[id];if(n){GRAPH.sel=n;showGraphInfo(n);}}
+'''
+
 
 
 def _render_page() -> str:
@@ -1595,6 +1864,35 @@ def _render_page() -> str:
   .empty{padding:56px 20px;text-align:center;color:var(--faint);font-size:13px;}
   .pane{display:none;}
   .pane.on{display:block;}
+
+  /* context graph */
+  .gwrap{display:grid;grid-template-columns:1fr 300px;gap:14px;align-items:stretch;}
+  @media (max-width:1100px){.gwrap{grid-template-columns:1fr;}}
+  .gcanvas-wrap{position:relative;background:radial-gradient(ellipse 80% 80% at 50% 40%,#0e131b,var(--ink-2));border:1px solid var(--line);border-radius:12px;overflow:hidden;height:560px;}
+  #gcanvas{display:block;width:100%;height:100%;cursor:grab;}
+  #gcanvas:active{cursor:grabbing;}
+  .glegend{position:absolute;top:12px;left:12px;background:rgba(8,10,14,.72);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:11px;color:var(--muted);backdrop-filter:blur(4px);pointer-events:none;}
+  .gl-row{display:flex;align-items:center;gap:8px;line-height:1.7;}
+  .gl-dot{width:9px;height:9px;border-radius:50%;flex:none;}
+  .gl-ring{width:10px;height:10px;border-radius:50%;flex:none;border:1.5px dashed var(--med);}
+  .ghint{position:absolute;bottom:11px;left:0;right:0;text-align:center;font-family:var(--mono);font-size:10px;color:var(--faint);pointer-events:none;}
+  .ginfo{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px 16px 18px;overflow-y:auto;height:560px;}
+  .gi-empty{color:var(--faint);font-size:12px;line-height:1.6;}
+  .gi-empty span{color:var(--ghost);font-size:11.5px;}
+  .gi-kind{font-family:var(--mono);font-size:9.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--faint);}
+  .gi-title{font-size:15px;font-weight:700;letter-spacing:-.02em;margin:6px 0 12px;word-break:break-word;color:var(--text-bright);}
+  .gi-kv{display:flex;justify-content:space-between;gap:10px;padding:7px 0;border-bottom:1px solid var(--line);font-size:12px;}
+  .gi-kv .k{color:var(--faint);}
+  .gi-kv .v{color:var(--text);font-family:var(--mono);text-align:right;}
+  .gi-bar{height:6px;border-radius:4px;background:var(--panel-3);overflow:hidden;margin-top:6px;}
+  .gi-bar i{display:block;height:100%;border-radius:4px;}
+  .gi-links{margin-top:14px;}
+  .gi-link{display:flex;align-items:center;gap:8px;font-size:12px;padding:6px 0;color:var(--muted);border-bottom:1px solid rgba(37,43,54,.5);cursor:pointer;}
+  .gi-link:hover{color:var(--text);}
+  .gi-link .gl-dot{width:8px;height:8px;}
+  .gfs{position:absolute;top:12px;right:12px;background:rgba(8,10,14,.8);border:1px solid var(--line-2);color:var(--muted);font-size:11.5px;font-weight:600;padding:6px 11px;border-radius:9px;text-decoration:none;display:flex;align-items:center;gap:6px;transition:.15s;z-index:5;}
+  .gfs svg{width:13px;height:13px;}
+  .gfs:hover{color:var(--accent);border-color:var(--accent-dim);background:var(--accent-soft);}
 
   /* add analyst form */
   .addform{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin-bottom:18px;max-width:620px;}
@@ -1797,6 +2095,7 @@ def _render_page() -> str:
       <button class="tab" data-p="fpr" onclick="switchTab('fpr')">Accuracy &amp; FP Review</button>
       <button class="tab" data-p="acc" onclick="switchTab('acc')">Analyst Accuracy <span class="cnt" id="cnt-acc-tab">0</span></button>
       <button class="tab" data-p="ana" onclick="switchTab('ana')">Analyst Registry <span class="cnt">6</span></button>
+      <button class="tab" data-p="graph" onclick="switchTab('graph')">Context Graph <span class="cnt" id="cnt-graph-tab">0</span></button>
     </div>
 
     <!-- ACCURACY & FP REVIEW PANE -->
@@ -1960,6 +2259,30 @@ def _render_page() -> str:
         <thead><tr><th>Display name</th><th>Email</th><th>Role</th><th>Attributed comments</th><th></th></tr></thead>
         <tbody id="tb-ana"></tbody>
       </table></div></div>
+    </div>
+
+    <!-- CONTEXT GRAPH PANE -->
+    <div class="pane" id="pane-graph">
+      <div class="gwrap">
+        <div class="gcanvas-wrap">
+          <canvas id="gcanvas"></canvas>
+          <a class="gfs" href="/memory/graph" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>Open full screen</a>
+          <div class="glegend">
+            <div class="gl-row"><span class="gl-dot" style="background:#6C93C0"></span>Device</div>
+            <div class="gl-row"><span class="gl-dot" style="background:#9E86F0"></span>User</div>
+            <div class="gl-row" style="margin-top:6px;color:var(--faint);font-size:9.5px;letter-spacing:.08em">ALERT VERDICT</div>
+            <div class="gl-row"><span class="gl-dot" style="background:#46B87A"></span>Auto-closed FP</div>
+            <div class="gl-row"><span class="gl-dot" style="background:#E8913A"></span>Auto-closed TP</div>
+            <div class="gl-row"><span class="gl-dot" style="background:#6C93C0"></span>Needs L2</div>
+            <div class="gl-row"><span class="gl-dot" style="background:#F05552"></span>Urgent</div>
+            <div class="gl-row" style="margin-top:6px"><span class="gl-ring"></span>AI↔human disagreement</div>
+          </div>
+          <div class="ghint">drag to reposition · hover a node to trace its links · click for details</div>
+        </div>
+        <div class="ginfo" id="ginfo">
+          <div class="gi-empty">Hover or click a node.<br/><span>Devices and users are the entities RAPTOR tracks; alerts link them, colored by verdict. A dashed ring marks where the AI and the analyst disagreed — the memory it learned from.</span></div>
+        </div>
+      </div>
     </div>
 
     <!-- ANALYST ACCURACY PANE -->
@@ -2716,7 +3039,10 @@ function switchTab(p,skipHash){
   document.querySelectorAll('.tab').forEach(function(t){t.classList.toggle('on',t.dataset.p===p);});
   document.querySelectorAll('.pane').forEach(function(pane){pane.classList.toggle('on',pane.id==='pane-'+p);});
   if(!skipHash){ try{ history.replaceState(null,'','#'+p); }catch(e){} }
+  if(p==='graph'){gInit();ensureGraph();startGraph();}else{stopGraph();}
 }
+
+//%%GRAPH_JS%%
 function tabFromHash(){
   var p=(location.hash||'').replace(/^#/,'');
   // Only a hash naming a pane that exists — otherwise leave the default tab alone.
@@ -2918,8 +3244,8 @@ var NAV={'Triage Console':'/edr-triage','AI Memory':'/memory/quarantine','Dashbo
 document.querySelectorAll('.rail .navbtn').forEach(function(b){var tip=(b.querySelector('.tip')||{}).textContent||'';if(NAV[tip])b.onclick=function(){location.href=NAV[tip];};});
 
 tabFromHash();
-loadShadow();loadFpReport();loadAutocloseReport();loadQuar();loadGold();loadAna();loadHealth();loadAcc();loadSugg();loadPA();
+loadShadow();loadFpReport();loadAutocloseReport();loadQuar();loadGold();loadAna();loadHealth();loadAcc();loadSugg();loadPA();loadGraph();
 </script>
 
 </body>
-</html>"""
+</html>""".replace("//%%GRAPH_JS%%", _GRAPH_JS)
